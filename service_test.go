@@ -312,6 +312,74 @@ func TestWatchReportsMergedView(t *testing.T) {
 	}
 }
 
+// Only an answer that carries the SRV record reports an instance and counts
+// as a sign of life; PTR-only and TXT-only packets are merged silently.
+func TestWatchPartialAnswerIsSilent(t *testing.T) {
+	params, _, events := tParams(true)
+	st := newBrowseState()
+	ctx := context.Background()
+	t0 := time.Now()
+
+	st.process(ctx, params, parseAnswers(tMsg(tPTR(4500), tSRV(120, 0, 0), tA(120, "192.168.1.20")), params), t0)
+	<-events
+	st.process(ctx, params, parseAnswers(tMsg(tPTR(4500)), params), t0.Add(100*time.Second))
+	st.process(ctx, params, parseAnswers(tMsg(tTXT(4500)), params), t0.Add(110*time.Second))
+	if len(events) != 0 {
+		t.Fatalf("a PTR-only or TXT-only packet must not report the instance")
+	}
+	if !st.heard[tKey].Equal(t0) {
+		t.Fatalf("a PTR-only or TXT-only packet must not count as a sign of life")
+	}
+	// The TXT is still merged into the next report.
+	st.process(ctx, params, parseAnswers(tMsg(tSRV(120, 0, 0)), params), t0.Add(115*time.Second))
+	if e := (<-events).Entry; len(e.Text) != 1 || len(e.AddrIPv4) != 1 {
+		t.Fatalf("expected the merged TXT and address, got %v / %v", e.Text, e.AddrIPv4)
+	}
+}
+
+// When the last address of a reported instance is withdrawn the subscriber is
+// told, with a report that has no address.
+func TestWatchLastAddressWithdrawn(t *testing.T) {
+	params, _, events := tParams(true)
+	st := newBrowseState()
+	ctx := context.Background()
+	now := time.Now()
+
+	// Never reported and no address: nothing to say.
+	st.process(ctx, params, parseAnswers(tMsg(tSRV(120, 0, 0)), params), now)
+	if len(events) != 0 {
+		t.Fatalf("an instance without an address must not be reported first")
+	}
+	st.process(ctx, params, parseAnswers(tMsg(tSRV(120, 0, 0), tA(120, "192.168.1.20")), params), now)
+	<-events
+	st.process(ctx, params, parseAnswers(tMsg(tSRV(120, 0, 0), tA(0, "192.168.1.20")), params), now)
+	if len(events) != 1 {
+		t.Fatalf("expected one report for the withdrawn address, got %d", len(events))
+	}
+	ev := <-events
+	if ev.Removed || len(ev.Entry.AddrIPv4) != 0 || len(ev.Entry.AddrIPv6) != 0 {
+		t.Fatalf("expected a report without addresses, got %+v / %+v", ev, ev.Entry)
+	}
+}
+
+// When the SRV record points at another host, the old host's addresses are
+// not carried over.
+func TestWatchTargetChange(t *testing.T) {
+	params, _, events := tParams(true)
+	st := newBrowseState()
+	ctx := context.Background()
+	now := time.Now()
+	st.process(ctx, params, parseAnswers(tMsg(tSRV(120, 0, 0), tA(120, "192.168.1.20")), params), now)
+	<-events
+
+	moved := &dns.SRV{Hdr: rrHeader(tKey, dns.TypeSRV, 120), Port: 123, Target: "other-host.local."}
+	st.process(ctx, params, parseAnswers(tMsg(moved), params), now)
+	ev := <-events
+	if ev.Entry.HostName != "other-host.local." || len(ev.Entry.AddrIPv4) != 0 {
+		t.Fatalf("expected the new host without the old address, got %s / %v", ev.Entry.HostName, ev.Entry.AddrIPv4)
+	}
+}
+
 // A goodbye is reported once, in order with the reports, and only for an
 // instance that has been reported.
 func TestWatchGoodbye(t *testing.T) {
@@ -402,6 +470,70 @@ func TestWatchStatePurge(t *testing.T) {
 	st.process(ctx, params, map[string]*answer{}, t0.Add(200*time.Second))
 	if len(st.known) != 0 || len(st.reported) != 0 || len(st.heard) != 0 {
 		t.Fatalf("expected the silent instance to be forgotten, got %d/%d/%d", len(st.known), len(st.reported), len(st.heard))
+	}
+}
+
+// Browse does not keep the entries it has reported.
+func TestBrowseKeepsNoEntries(t *testing.T) {
+	params, entries, _ := tParams(false)
+	st := newBrowseState()
+	st.process(context.Background(), params, parseAnswers(tMsg(tPTR(4500), tSRV(120, 0, 0), tA(120, "192.168.1.20")), params), time.Now())
+	if len(entries) != 1 || len(st.known) != 0 || !st.reported[tKey] {
+		t.Fatalf("expected one report and no cached entry, got %d / %d", len(entries), len(st.known))
+	}
+}
+
+// A watch whose very first query cannot be sent does not return an error: it
+// ends, and closes events, like a watch that fails later.
+func TestWatchFirstQueryFails(t *testing.T) {
+	resolver, err := NewResolver(nil)
+	if err != nil {
+		t.Fatalf("Expected create resolver success, but got %v", err)
+	}
+	if resolver.c.ipv4conn != nil {
+		resolver.c.ipv4conn.Close()
+	}
+	if resolver.c.ipv6conn != nil {
+		resolver.c.ipv6conn.Close()
+	}
+	events := make(chan WatchEvent, 100)
+	if err := resolver.Watch(context.Background(), mdnsService, mdnsDomain, time.Hour, nil, events); err != nil {
+		t.Fatalf("expected no error, the watch just ends; got %v", err)
+	}
+	select {
+	case _, ok := <-events:
+		if ok {
+			t.Fatalf("expected events to be closed")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("events was not closed")
+	}
+}
+
+// A closed kick channel is ignored; it must not turn into a query storm.
+func TestWatchQueryClosedKick(t *testing.T) {
+	resolver, err := NewResolver(nil)
+	if err != nil {
+		t.Fatalf("Expected create resolver success, but got %v", err)
+	}
+	defer resolver.c.shutdown()
+	params, _, _ := tParams(true)
+	params.queryInterval = time.Hour
+	kick := make(chan struct{})
+	close(kick)
+	params.kick = kick
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- resolver.c.watchQuery(ctx, params) }()
+	time.Sleep(300 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("expected the query loop to end with the context, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("the query loop did not end")
 	}
 }
 

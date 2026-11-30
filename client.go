@@ -107,8 +107,15 @@ func (r *Resolver) Browse(ctx context.Context, service, domain string, entries c
 // off and stops). kick may be nil; a value received on it sends the query at
 // once, for a subscriber that knows the network has just changed.
 //
-// events is closed when the watch ends: when ctx is done, when no interface
-// accepts the query any more, or when every receive socket has failed.
+// An instance is reported when an answer carries its SRV record; PTR-only or
+// TXT-only packets and the known-answer lists of other hosts' queries are no
+// proof that it is alive and are merged silently. An instance whose last
+// address has been withdrawn is reported once more, without addresses.
+//
+// Watch returns an error only for invalid arguments. A watch that cannot work
+// ends instead: events is closed when ctx is done, when no interface accepts
+// the query (also the very first one), or when every receive socket has
+// failed. The subscriber opens a new Resolver and Watch if it wants to go on.
 func (r *Resolver) Watch(ctx context.Context, service, domain string, interval time.Duration, kick <-chan struct{}, events chan<- WatchEvent) error {
 	if interval <= 0 {
 		return fmt.Errorf("zeroconf: watch interval must be positive")
@@ -195,6 +202,12 @@ func (c *client) start(ctx context.Context, params *lookupParams, queryLoop func
 
 	if err := c.query(params); err != nil {
 		cancel()
+		if params.watch {
+			// The receive loop is already running and closes the events
+			// channel on the cancel; returning an error as well would leave
+			// the caller unsure who owns the channel.
+			return nil
+		}
 		return err
 	}
 	// If previous probe was ok, it should be fine now. In case of an error later on,
@@ -247,16 +260,23 @@ func (c *client) mainloop(ctx context.Context, cancel context.CancelFunc, params
 			return
 		case <-recvExit:
 			receivers--
-			if receivers > 0 {
+			if receivers > 0 || !params.watch {
+				// Browse and Lookup keep their behaviour: they end with
+				// the context only.
 				continue
 			}
-			// Stop the query loop as well: it would go on writing to
-			// sockets that are gone.
+			// A watch that can no longer hear anything ends. Stop the query
+			// loop as well: it would go on writing to sockets that are gone.
 			cancel()
 			params.done()
 			c.shutdown()
 			return
 		case msg := <-msgCh:
+			if params.watch && !msg.Response {
+				// A query of another host; the records in its known-answer
+				// list say nothing about what is alive now.
+				continue
+			}
 			st.process(ctx, params, parseAnswers(msg, params), time.Now())
 		}
 	}
@@ -419,7 +439,24 @@ func (st *browseState) process(ctx context.Context, params *lookupParams, answer
 		if params.watch {
 			e = mergeEntry(st.known[key], a)
 			st.known[key] = e
+			if !a.hasSRV {
+				// Merged, but not reported and not counted as a sign of
+				// life: only the SRV record is.
+				continue
+			}
 			st.heard[key] = now
+			if len(e.AddrIPv4) == 0 && len(e.AddrIPv6) == 0 {
+				// Not reportable without an address - unless the subscriber
+				// knows the instance: then it has to learn that the last
+				// address is gone.
+				if st.reported[key] {
+					select {
+					case params.events <- WatchEvent{Entry: copyEntry(e)}:
+					case <-ctx.Done():
+					}
+				}
+				continue
+			}
 		} else if st.reported[key] {
 			continue
 		}
@@ -448,7 +485,6 @@ func (st *browseState) process(ctx context.Context, params *lookupParams, answer
 			case params.Entries <- e:
 			case <-ctx.Done():
 			}
-			st.known[key] = e
 		}
 		st.reported[key] = true
 		if !params.isBrowsing {
@@ -500,6 +536,11 @@ func mergeEntry(prev *ServiceEntry, a *answer) *ServiceEntry {
 	}
 	if !a.hasTXT {
 		out.Text = append([]string(nil), prev.Text...)
+	}
+	if a.hasSRV && a.entry.HostName != prev.HostName {
+		// The instance moved to another host: the old host's addresses are
+		// not its addresses.
+		return out
 	}
 	if !a.hasA {
 		out.AddrIPv4 = withoutIPs(prev.AddrIPv4, a.goneIPv4)
@@ -645,19 +686,34 @@ func (c *client) periodicQuery(ctx context.Context, params *lookupParams) error 
 	}
 }
 
+// minKickSpacing is the shortest time between two queries of a watch. Kicks
+// that arrive sooner are dropped, so a flapping link cannot turn into a burst
+// of multicast queries.
+const minKickSpacing = time.Second
+
 // watchQuery repeats the query every params.queryInterval, and at once when
 // params.kick fires, until ctx is done. It returns an error when no interface
 // accepts the query any more; the caller then ends the watch.
 func (c *client) watchQuery(ctx context.Context, params *lookupParams) error {
 	ticker := time.NewTicker(params.queryInterval)
 	defer ticker.Stop()
+	kick := params.kick // a nil channel never fires
+	last := time.Now()  // start() has just sent the first query
 	for {
 		select {
 		case <-ticker.C:
-		case <-params.kick: // a nil channel never fires
+		case _, ok := <-kick:
+			if !ok {
+				kick = nil // closed by the subscriber: stop listening to it
+				continue
+			}
+			if time.Since(last) < minKickSpacing {
+				continue
+			}
 		case <-ctx.Done():
 			return nil
 		}
+		last = time.Now()
 		if err := c.query(params); err != nil {
 			return err
 		}
