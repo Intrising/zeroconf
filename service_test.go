@@ -644,3 +644,63 @@ func TestWatchArguments(t *testing.T) {
 		t.Fatalf("expected an error for a nil events channel")
 	}
 }
+
+// TestAnnounce registers a service, lets its own announcements pass, then
+// expects Announce to make a watcher see the instance again without any query
+// (the watch interval is one hour and it is never kicked), and expects
+// Announce after Shutdown to send nothing.
+func TestAnnounce(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	name := "test--announce-xxxx"
+	server, err := Register(name, mdnsService, mdnsDomain, mdnsPort, []string{"txtv=0"}, nil)
+	if err != nil {
+		t.Fatalf("Expected register success, but got %v", err)
+	}
+	resolver, err := NewResolver(nil)
+	if err != nil {
+		t.Fatalf("Expected create resolver success, but got %v", err)
+	}
+	events := make(chan WatchEvent, 100)
+	if err := resolver.Watch(ctx, mdnsService, mdnsDomain, time.Hour, nil, events); err != nil {
+		t.Fatalf("Expected watch success, but got %v", err)
+	}
+	// Reports of the instance (not goodbyes) received within d.
+	reports := func(d time.Duration) int {
+		n := 0
+		timer := time.NewTimer(d)
+		defer timer.Stop()
+		for {
+			select {
+			case ev, ok := <-events:
+				if !ok {
+					return n
+				}
+				if ev.Entry.Instance == name && !ev.Removed {
+					n++
+				}
+			case <-timer.C:
+				return n
+			}
+		}
+	}
+	// The probe's announcements (after 0 s and 1 s) and the answer to the
+	// watch's only query are all in by now.
+	reports(4 * time.Second)
+	if n := reports(1500 * time.Millisecond); n != 0 {
+		t.Fatalf("expected silence before Announce, got %d report(s)", n)
+	}
+
+	server.Announce()
+	if n := reports(2500 * time.Millisecond); n < 2 {
+		t.Fatalf("expected the two announcements of Announce, got %d report(s)", n)
+	}
+
+	server.Shutdown()
+	reports(time.Second) // the goodbye
+	server.Announce()
+	if n := reports(2 * time.Second); n != 0 {
+		t.Fatalf("expected nothing from Announce after Shutdown, got %d report(s)", n)
+	}
+}
