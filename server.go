@@ -743,22 +743,53 @@ func (s *Server) probe() {
 	//    at least a factor of two with every response sent.
 	timeout := 1 * time.Second
 	for i := 0; i < multicastRepetitions; i++ {
-		for _, intf := range s.ifaces {
-			resp := new(dns.Msg)
-			resp.MsgHdr.Response = true
-			// TODO: make response authoritative if we are the publisher
-			resp.Compress = true
-			resp.Answer = []dns.RR{}
-			resp.Extra = []dns.RR{}
-			s.composeLookupAnswers(resp, s.ttl, intf.Index, nil, true)
-// 			log.Printf("[zeroconf-dbg] probe announcement iface=%s ttl=%d service=%s", intf.Name, s.ttl, s.service.ServiceName())
-			if err := s.multicastResponse(resp, intf.Index); err != nil {
-				log.Println("[ERR] zeroconf: failed to send announcement:", err.Error())
-			}
-		}
+		s.announceOnce()
 		time.Sleep(timeout)
 		timeout *= 2
 	}
+}
+
+// announceOnce multicasts the unsolicited response carrying every record of
+// the service (PTR, SRV, TXT, A, AAAA) once on each interface.
+func (s *Server) announceOnce() {
+	for _, intf := range s.ifaces {
+		resp := new(dns.Msg)
+		resp.MsgHdr.Response = true
+		// TODO: make response authoritative if we are the publisher
+		resp.Compress = true
+		resp.Answer = []dns.RR{}
+		resp.Extra = []dns.RR{}
+		s.composeLookupAnswers(resp, s.ttl, intf.Index, nil, true)
+		if err := s.multicastResponse(resp, intf.Index); err != nil {
+			log.Println("[ERR] zeroconf: failed to send announcement:", err.Error())
+		}
+	}
+}
+
+// Announce multicasts the full announcement of the service again, twice one
+// second apart (RFC 6762 8.3), without a goodbye and without probing. Register
+// announces once when it has probed; a caller uses this when that announcement
+// may not have left the device - the interface was down while it was sent - or
+// when the link came back and peers may have lost the records (RFC 6762 8.3:
+// announce again when connectivity may have changed). It returns at once; the
+// repetition stops when the server is shut down.
+func (s *Server) Announce() {
+	go func() {
+		for i := 0; i < multicastRepetitions; i++ {
+			if i > 0 {
+				time.Sleep(time.Second)
+			}
+			// Same gate as announceText: never re-announce a service whose
+			// goodbye is already on the wire.
+			s.shutdownLock.Lock()
+			down := s.isShutdown
+			s.shutdownLock.Unlock()
+			if down {
+				return
+			}
+			s.announceOnce()
+		}
+	}()
 }
 
 // announceText sends a Text announcement with cache flush enabled
